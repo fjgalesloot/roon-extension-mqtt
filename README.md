@@ -16,16 +16,20 @@ To run as a systemd service, change the provided .service file as necessary and 
 You can set the hostname or IP address of the MQTT broker in the settings with the Roon application.
 
 ### Docker
-You can also run this extension as a docker container. Example command:
+You can also run this extension as a docker container. You'll have to use host networking for the extenstion to work properly with Roon.
+
+Example commands:
 
 for the master (stable) branch:
 
-`docker run -v [volume or host-folder]:/usr/src/app/config/ fjgalesloot/roon-extension-mqtt:latest`
+`docker run -v [volume or host-folder]:/usr/src/app/config/ --network host fjgalesloot/roon-extension-mqtt:latest`
 
 
 or if you want to for the development (beta) branch: 
 
-`docker run -v [volume or host-folder]:/usr/src/app/config/ fjgalesloot/roon-extension-mqtt:beta`
+`docker run -v [volume or host-folder]:/usr/src/app/config/ --network host fjgalesloot/roon-extension-mqtt:beta`
+
+The images are built for linux/amd64, linux/arm64 and linux/arm/v7 by GitHub Actions: `latest` from the master branch, `beta` from the development branch (see `Docker Build Commands.md`).
 
 
 
@@ -43,9 +47,9 @@ The extension will ignore `+ 1` and similar when zones are grouped. So a grouped
 
 To control a zone or an output, push a MQTT message to a zone/output like the following examples:
 
-Send 'play' command to zone: publish to `roon/[zone-name]/command/` with message `play`
+Send 'play' command to zone: publish to `roon/[zone-name]/command` with message `play`
 
-Send 'play' command to output: publish to `roon/[zone-name]/[output-name]/command` with message `play`
+Send 'play' command to output: publish to `roon/[zone-name]/command/[output-name]` with message `play`
 
 Available commands to use as message are defined by the RoonApiTransport: `play | pause | playpause | stop | previous | next`
 
@@ -57,7 +61,7 @@ Set 'shuffle' for a zone: publish to `roon/[zone-name]/settings/set/shuffle` wit
 
 Allowed messages for shuffle are: `true | false`
 
-Set 'repeat' or 'loop' mode for a zone: publish to `roon/[zone-name]/[output-name]/settings/set/repeat` with message `all`
+Set 'repeat' or 'loop' mode for a zone: publish to `roon/[zone-name]/settings/set/repeat` with message `all`
 
 Allowed messages for repeat are: `disabled | one | all`
 
@@ -99,3 +103,65 @@ Examples (message is case insensitive):
 - publish to `roon/[zone-name]/browse/artists` the message containing `{"title":"artist name", "album":"album title", "action":"Shuffled"}` starts the album shuffled
 - publish to `roon/[zone-name]/browse/artists` the message containing `{"title":"artist name", "album":"album title", "action":"Queue"}` queues the album
 - publish to `roon/[zone-name]/browse/albums` the message containing `album title` starts the first album with the album title (Play Now)
+
+### Grouping outputs
+
+- publish to `roon/[zone-name]/outputs/add` the message containing the output name to group that output with the zone
+- publish to `roon/[zone-name]/outputs/remove` the message containing the output name to remove that output from its group
+
+## Sleep timer (EXPERIMENTAL)
+
+Since version 2.4.0 the extension can control Roon's own, built-in sleep timer per zone (the moon icon in the Roon apps), and publishes its state.
+
+**The official Roon API has no sleep timer.** This feature therefore uses Roon's *private* protocol (the one Roon's own apps use, TCP port 9332 on the Core). That protocol is unofficial and undocumented, and it may change or stop working with any Roon update. When that happens, only the sleep timer stops working: the rest of the extension keeps running, and the failure is shown in the extension status in Roon and on MQTT.
+
+The feature is **off by default**. Turn it on in the extension settings in Roon: *Experimental: Roon sleep timer (private protocol)*.
+
+Optional settings:
+
+- *Server broker id override*: 32 hexadecimal characters. Only needed when the connection is refused with the ids derived from the Core id.
+- *Core host/IP override*: normally the address of the Core found by the official API is used.
+
+What the extension does, to stay gentle on the Core:
+
+- it keeps one connection open (no connection per command, and no polling); the state is read from the zone updates the Core pushes;
+- the only calls it makes are reading the Core's root service (which makes the Core send its zones) and `Zone::SetSleepTimer`, plus the protocol's keepalive every 10 seconds;
+- it reconnects with a growing wait (30 seconds up to 5 minutes), renews the connection every night at 04:00, and stops trying after three refused handshakes in a row (save the extension settings to try again).
+
+### Topics
+
+Set the timer: publish to `roon/[zone-name]/sleep_timer/set` with message
+
+- whole minutes, `1` to `720` (for example `30`), to start the timer;
+- `off` or `0` to cancel it.
+
+The Roon apps offer 15, 30, 45, 60 and 120 minutes.
+
+State, per zone (retained when *Retain messages* is enabled):
+
+| Topic | Payload |
+| --- | --- |
+| `roon/[zone-name]/sleep_timer/enabled` | `true` or `false` |
+| `roon/[zone-name]/sleep_timer/minutes` | the duration last chosen, in minutes. Roon keeps this value after the timer is cancelled. Empty when Roon has none. |
+| `roon/[zone-name]/sleep_timer/expires` | when the timer ends, ISO 8601 in UTC (for example `2026-12-02T22:15:00.000Z`); empty when the timer is off |
+
+The remaining time is not published; compute it from `expires`.
+
+Availability (always retained):
+
+| Topic | Payload |
+| --- | --- |
+| `roon/sleep_timer/available` | `true` when the private connection is up, otherwise `false` (also when the feature is disabled) |
+| `roon/sleep_timer/status` | a short text with the reason, for example `disabled in the extension settings` or the connection error |
+
+`roon/online` still says whether the extension itself is running.
+
+### Credits
+
+The private-protocol client in `lib/roon-direct` is copied and adapted from [Rouen](https://github.com/meltface-80/Rouen) (MIT, Lewis Menzies), which ported it from [arthursoares/roon-api-reverse-engineering](https://github.com/arthursoares/roon-api-reverse-engineering) (MIT, Arthur Soares). See `lib/roon-direct/LICENSE`.
+
+## Development
+
+Run the tests with `npm test`. The sleep timer tests run against a simulated Core: they check the extension's side of the protocol and its error handling, not the behaviour of a real Roon Core.
+
+Note: the Roon API packages are installed from the master branches of the `roonlabs` GitHub repositories (they are not published to npm).

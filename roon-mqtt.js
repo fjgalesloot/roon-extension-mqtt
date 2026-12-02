@@ -1,6 +1,7 @@
 const package_json = require('./package.json');
 const mqtt = require('mqtt');
 const fs = require('fs');
+const roonSleepTimer = require('./roon-sleeptimer.js');
 var mqttClient, roonCore, roonZones = {};
 var debug = false;
 var trace = false;
@@ -28,7 +29,7 @@ function mqttPublishJson(mqttBase, mqttClient, jsonData, retainFlag) {
 			}
 		}
 	} else {
-		if (debug) { console.log('*** mqtt_publish_JSON called but unable to publish. mqtt_client=%s', typeof mqttclient !== 'undefined' ? JSON.stringify(mqttclient) : 'undefined'); }
+		if (debug) { console.log('*** mqtt_publish_JSON called but unable to publish. mqtt_client=%s', mqttClient ? (mqttClient.connected ? 'connected' : 'not connected') : 'undefined'); }
 	}
 }
 
@@ -54,7 +55,7 @@ function mqttGetClient() {
 			try {
 				options.ca = fs.readFileSync('config/' + mySettings.tls_cafile);
 			} catch (err) {
-				roonSvcStatus.set_status("Unable to open CA File (" + err + ")", true);
+				setMqttStatus("Unable to open CA File (" + err + ")", true);
 				return null;
 			}
 		}
@@ -63,7 +64,7 @@ function mqttGetClient() {
 		mqttClient = mqtt.connect(protocol + mySettings.mqttbroker, options);
 
 		mqttClient.on('error', function (err) {
-			roonSvcStatus.set_status("MQTT Broker Offline (" + err + ")", true);
+			setMqttStatus("MQTT Broker Offline (" + err + ")", true);
 		});
 
 		mqttClient.on('connect', () => {
@@ -77,11 +78,13 @@ function mqttGetClient() {
 			mqttClient.subscribe(mySettings.mqttroot + '/+/outputs/add');
 			mqttClient.subscribe(mySettings.mqttroot + '/+/outputs/remove');
 			mqttClient.subscribe(mySettings.mqttroot + "/+/seek/set");
-			roonSvcStatus.set_status("MQTT Broker Connected", false);
+			mqttClient.subscribe(mySettings.mqttroot + "/+/sleep_timer/set");
+			setMqttStatus("MQTT Broker Connected", false);
+			sleepTimerRepublishAll();
 		});
 
 		mqttClient.on('offline', () => {
-			roonSvcStatus.set_status("MQTT Broker Offline", true);
+			setMqttStatus("MQTT Broker Offline", true);
 		});
 
 		mqttClient.on('message', function (topic, message) {
@@ -108,7 +111,7 @@ function mqttGetClient() {
 						if (output == null) {
 							console.log('*** output %s not found in zone %s!', topicSplit[3], zoneName);
 						} else {
-							controlOutput(output["output_id"], message);
+							controlOutput(output["output_id"], message, zoneName);
 						}
 					} else if (topicSplit[2] === 'outputs' && topicSplit[4] === 'volume' && topicSplit[5] === 'set') {
 						// adjust volume of an output
@@ -143,12 +146,15 @@ function mqttGetClient() {
 						} else {
 							changeOutputPower(output["output_id"], message);
 						}
-					} if (topicSplit[2] === "seek" && topicSplit[3] === "set" && topicSplit.length == 4) {
+					} else if (topicSplit[2] === "seek" && topicSplit[3] === "set" && topicSplit.length == 4) {
 						// Change seek position for a zone
 						if (debug) { console.log("*** go to position %s in zone with id=%s", message, roonZone["zone_id"]); }
 						if (!isNaN(message)) {
 							roonCore.services.RoonApiTransport.seek(roonZone["zone_id"], "absolute", parseInt(message.toString()));
 						}
+					} else if (topicSplit[2] === 'sleep_timer' && topicSplit[3] === 'set' && topicSplit.length == 4) {
+						// Experimental: Roon's own sleep timer, through the private protocol
+						setZoneSleepTimer(roonZone, message);
 					} else if (topicSplit[2] === 'browse' && topicSplit.length == 4) {
 						let zoneId = roonZone["zone_id"];
 						let hierarchy = topicSplit[3].toString().toLowerCase();
@@ -168,8 +174,136 @@ function mqttGetClient() {
 		});
 	} catch (err) {
 		if (debug) { console.log('*** Error connecting: %s', err); }
-		roonSvcStatus.set_status("MQTT Broker Offline (error)", true);
+		setMqttStatus("MQTT Broker Offline (error)", true);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Extension status line: the MQTT state, plus the sleep timer's when enabled
+// ---------------------------------------------------------------------------
+var mqttStatus = { text: "Starting", error: false };
+
+function setMqttStatus(text, isError) {
+	mqttStatus = { text: text, error: isError };
+	updateStatus();
+}
+
+function updateStatus() {
+	if (typeof roonSvcStatus === 'undefined') { return; }
+	let text = mqttStatus.text;
+	if (mySettings && mySettings.sleeptimer) {
+		text += " | Sleep timer (experimental): " + (sleepAvailability.available ? "available" : "unavailable") + " - " + sleepAvailability.reason;
+	}
+	roonSvcStatus.set_status(text, mqttStatus.error);
+}
+
+// ---------------------------------------------------------------------------
+// Experimental: Roon's own sleep timer, through Roon's private protocol.
+// See roon-sleeptimer.js. Nothing here may disturb the official API or MQTT.
+// ---------------------------------------------------------------------------
+var sleepAvailability = { available: false, reason: "disabled in the extension settings" };
+var sleepStates = {};      // zone_id -> { enabled, minutes, expires }
+var sleepMqttCache = {};   // topic -> payload last published
+
+var sleepTimer = roonSleepTimer.createSleepTimer({
+	log: function (line) { console.log(line); },
+	onZoneState: function (zoneId, state) {
+		sleepStates[zoneId] = state;
+		sleepTimerPublishZone(zoneId);
+	},
+	onAvailability: function (available, reason) {
+		sleepAvailability = { available: available, reason: reason };
+		sleepTimerPublishAvailability();
+		updateStatus();
+	}
+});
+
+function sleepTimerPublish(topic, payload, retain) {
+	if (!mqttClient || !mqttClient.connected) { return; }
+	if (sleepMqttCache[topic] === payload) { return; }
+	sleepMqttCache[topic] = payload;
+	mqttClient.publish(topic, payload, { retain: !!retain });
+}
+
+function sleepTimerPublishAvailability() {
+	try {
+		sleepTimerPublish(mySettings.mqttroot + '/sleep_timer/available', sleepAvailability.available ? 'true' : 'false', true);
+		sleepTimerPublish(mySettings.mqttroot + '/sleep_timer/status', sleepAvailability.reason, true);
+	} catch (err) {
+		console.log('*** sleep timer: publishing availability failed: %s', err);
+	}
+}
+
+function sleepTimerPublishZone(zoneId) {
+	try {
+		let state = sleepStates[zoneId];
+		let zoneName = roonZoneFindById(zoneId);
+		if (!state || !zoneName) { return; }
+		let base = mySettings.mqttroot + '/' + zoneToMqttTopic(zoneName) + '/sleep_timer/';
+		if (debug) { console.log('*** sleep timer: zone %s state %s', zoneName, JSON.stringify(state)); }
+		sleepTimerPublish(base + 'enabled', state.enabled ? 'true' : 'false', mySettings.retain);
+		sleepTimerPublish(base + 'minutes', state.minutes === null ? '' : String(state.minutes), mySettings.retain);
+		sleepTimerPublish(base + 'expires', state.expires || '', mySettings.retain);
+	} catch (err) {
+		console.log('*** sleep timer: publishing zone state failed: %s', err);
+	}
+}
+
+/** After the MQTT client (re)connected: publish everything again. */
+function sleepTimerRepublishAll() {
+	sleepMqttCache = {};
+	sleepTimerPublishAvailability();
+	for (var zoneId in sleepStates) {
+		sleepTimerPublishZone(zoneId);
+	}
+}
+
+/** Start or stop the private connection to match the settings and the paired Core. */
+function sleepTimerApply() {
+	try {
+		if (!mySettings.sleeptimer) {
+			sleepTimer.stop("disabled in the extension settings");
+			sleepStates = {};
+		} else if (!roonCore) {
+			sleepTimer.stop("waiting for a paired Roon Core");
+		} else {
+			let host = (mySettings.sleeptimer_host || '').trim();
+			if (!host && roonCore.moo && roonCore.moo.transport) { host = roonCore.moo.transport.host; }
+			sleepTimer.start({
+				host: host,
+				coreId: roonCore.core_id,
+				override: (mySettings.sleeptimer_brokerid || '').trim()
+			});
+		}
+	} catch (err) {
+		console.log('*** sleep timer: applying settings failed: %s', err);
+	}
+	updateStatus();
+}
+
+function setZoneSleepTimer(roonZone, message) {
+	let zoneName = roonZone["display_name"];
+	if (!mySettings.sleeptimer) {
+		console.log('*** sleep timer: ignored command for zone %s, the sleep timer is disabled in the extension settings', zoneName);
+		return;
+	}
+	let minutes = roonSleepTimer.parseMinutes(message);
+	if (minutes === null) {
+		console.log('*** sleep timer: invalid message for zone %s: "%s" (use off, 0 or whole minutes 1-%d)', zoneName, message, roonSleepTimer.MAX_MINUTES);
+		return;
+	}
+	if (debug) { console.log('*** sleep timer: set zone %s to %d minute(s)', zoneName, minutes); }
+	sleepTimer.set(roonZone["zone_id"], minutes).then(function (result) {
+		if (!result.ok) {
+			console.log('*** sleep timer: setting zone %s to %d minute(s) failed: %s', zoneName, minutes, result.why);
+		} else if (result.skipped) {
+			if (debug) { console.log('*** sleep timer: request for zone %s replaced by a newer one', zoneName); }
+		} else if (!result.seen) {
+			console.log('*** sleep timer: zone %s set to %d minute(s): %s', zoneName, minutes, result.why);
+		} else if (debug) {
+			console.log('*** sleep timer: zone %s now %s', zoneName, JSON.stringify(result.state));
+		}
+	});
 }
 
 function controlZone(zoneId, message) {
@@ -177,7 +311,7 @@ function controlZone(zoneId, message) {
 	roonCore.services.RoonApiTransport.control(zoneId, message.toString());
 }
 
-function controlOutput(outputId, message) {
+function controlOutput(outputId, message, zoneName) {
 	if (debug) { console.log('*** sending command %s to output with id=%s in zone=%s', message, outputId, zoneName); }
 	roonCore.services.RoonApiTransport.control(outputId, message.toString());
 }
@@ -217,6 +351,10 @@ function addOutputToZone(roonZone, outputId, message) {
 
 function removeOutputFromZone(roonZone, outputId, message) {
 	let zoneName = roonZone["display_name"];
+	let currentOutputs = [];
+	for (var index in roonZone["outputs"]) {
+		currentOutputs.push(roonZone["outputs"][index]["output_id"]);
+	}
 	if (currentOutputs.includes(outputId)) {
 		roonCore.services.RoonApiTransport.ungroup_outputs([outputId]);
 	} else if (debug) {
@@ -402,6 +540,34 @@ function makeLayout(settings) {
 		],
 		setting: "retain"
 	});
+	l.layout.push({
+		type: "label",
+		title: "Experimental: Roon sleep timer (private protocol)",
+	});
+	l.layout.push({
+		type: "dropdown",
+		title: "Sleep timer via Roon's private protocol (experimental, may break after a Roon update)",
+		values: [
+			{ title: "Disable", value: false },
+			{ title: "Enable", value: true }
+		],
+		setting: "sleeptimer"
+	});
+	let brokerIdItem = {
+		type: "string",
+		title: "Server broker id override (optional, 32 hex characters)",
+		setting: "sleeptimer_brokerid",
+	};
+	if (settings.sleeptimer_brokerid && !/^[0-9a-fA-F]{32}$/.test(String(settings.sleeptimer_brokerid).trim())) {
+		brokerIdItem.error = "Leave empty, or enter exactly 32 hexadecimal characters";
+		l.has_error = true;
+	}
+	l.layout.push(brokerIdItem);
+	l.layout.push({
+		type: "string",
+		title: "Core host/IP override (optional)",
+		setting: "sleeptimer_host",
+	});
 	return l;
 }
 
@@ -518,6 +684,7 @@ var roon = new RoonApi({
 						}
 					} else {
 						var zones = data[zoneEvent];
+						var newZones = (zoneEvent == 'zones' || zoneEvent == 'zones_added');
 						for (var index in zones) {
 							var zoneData = roonZoneJsonChangeOutputs(zones[index]);
 							var zoneName = zoneData.display_name || roonZoneFindById(zoneData.zone_id);
@@ -532,12 +699,14 @@ var roon = new RoonApi({
 								}
 								if (trace) { console.log('*** publising(if needed) to zone %s: %s', zoneName, JSON.stringify(zoneData)); }
 								mqttPublishJson(mySettings.mqttroot + '/' + zoneToMqttTopic(zoneName), mqttClient, zoneData, mySettings.retain);
+								if (newZones) { sleepTimerPublishZone(zoneData.zone_id); }
 							}
 						}
 					}
 				}
 			}
 		});
+		sleepTimerApply();
 	},
 
 	core_unpaired: function (core_) {
@@ -546,6 +715,9 @@ var roon = new RoonApi({
 			core_.display_version,
 			"-",
 			"LOST");
+		if (roonCore && roonCore.core_id === core_.core_id) {
+			sleepTimer.stop("the Roon Core was unpaired");
+		}
 	}
 });
 
@@ -585,6 +757,10 @@ if (typeof mySettings.tls_rejectUnauthorized === 'undefined') {
 	mySettings.tls_rejectUnauthorized = false;
 	saveDefaultSetting = true;
 }
+if (typeof mySettings.sleeptimer === 'undefined') {
+	mySettings.sleeptimer = false;
+	saveDefaultSetting = true;
+}
 
 if (saveDefaultSetting) { roon.save_config("settings", mySettings); }
 if (debug) { console.log('*** starting with Settings=%s', JSON.stringify(mySettings)); }
@@ -608,6 +784,7 @@ var roonSvcSettings = new RoonApiSettings(roon, {
 		}
 		if (debug) { console.log('*** new setting, reconnecting mqtt client. Settings=%s', JSON.stringify(mySettings)); }
 		mqttGetClient();
+		if (!isDryRun && !l.has_error) { sleepTimerApply(); }
 	}
 });
 

@@ -1,9 +1,11 @@
-FROM node:lts-buster-slim
-ENV DEBIAN_FRONTEND noninteractive
+# Node 22 LTS on Debian 12 (bookworm): the newest official Node image that still ships linux/arm/v7.
+# Node 22 is supported until April 2027; when arm/v7 can be dropped, move to node:lts-trixie-slim.
+FROM node:22-bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
   && apt-get -y upgrade \
-  && apt-get install -qqy --no-install-recommends bash curl bzip2 git \
+  && apt-get install -qqy --no-install-recommends bash ca-certificates git \
   && apt-get autoremove -y && apt-get clean \
   && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
@@ -16,8 +18,6 @@ WORKDIR /usr/src/app
 # where available (npm@5+)
 COPY package*.json /usr/src/app/
 
-# In case build is done outside of Github
-RUN git config --global http.sslverify false
 RUN npm install
 # If you are building your code for production
 # RUN npm ci --only=production
