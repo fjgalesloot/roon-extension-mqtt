@@ -29,6 +29,8 @@ or if you want to for the development (beta) branch:
 
 `docker run -v [volume or host-folder]:/usr/src/app/config/ --network host fjgalesloot/roon-extension-mqtt:beta`
 
+The images are built for linux/amd64, linux/arm64 and linux/arm/v7 by GitHub Actions: `latest` from the master branch, `beta` from the development branch (see `Docker Build Commands.md`).
+
 
 
 ## Topics

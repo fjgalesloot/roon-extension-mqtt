@@ -1,0 +1,90 @@
+# Builds the Docker image for linux/amd64, linux/arm64 and linux/arm/v7 and pushes it to Docker Hub.
+#
+#   push to master       -> fjgalesloot/roon-extension-mqtt:latest  and :<version>
+#   push to development  -> fjgalesloot/roon-extension-mqtt:beta    and :<version>-beta (and :development)
+#   pull request, or a manual run on another branch -> built for all platforms, not pushed
+#
+# <version> is read from package.json.
+# Needs two repository secrets (Settings > Secrets and variables > Actions):
+#   DOCKERHUB_USERNAME  the Docker Hub user
+#   DOCKERHUB_TOKEN     a Docker Hub access token with Read & Write access
+name: Docker image
+
+on:
+  push:
+    branches: [master, development]
+    paths-ignore:
+      - "**.md"
+      - "systemd-conf/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: fjgalesloot/roon-extension-mqtt
+  PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm test
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out tags
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          PUSH=false
+          TAGS="${IMAGE}:ci"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            case "${{ github.ref }}" in
+              refs/heads/master)
+                PUSH=true
+                TAGS="${IMAGE}:latest,${IMAGE}:${VERSION}" ;;
+              refs/heads/development)
+                PUSH=true
+                TAGS="${IMAGE}:beta,${IMAGE}:${VERSION}-beta,${IMAGE}:development" ;;
+            esac
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Version ${VERSION}, push=${PUSH}, tags=${TAGS}"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build (and push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
